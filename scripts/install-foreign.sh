@@ -20,6 +20,9 @@ RU_PUB_KEY_ARG=""
 UNINSTALL=0
 DRY_RUN=0
 XRAY_CONFIG=/usr/local/etc/xray/config.json
+XRAY_AWG_DROPIN=/etc/systemd/system/xray.service.d/10-awg.conf
+XRAY_DROPIN_CHANGED=0
+FOREIGN_SNAPSHOT=""
 
 usage() {
   cat <<'EOF'
@@ -50,12 +53,33 @@ parse_args() {
 }
 
 preflight_foreign() {
+  check_awg_ownership
   check_tunnel_conflict
-  if [[ ! -f $AWG_DIR/awg0.conf ]] && port_udp_busy "$AWG_PORT"; then
+  local active_awg_port="" udp_listeners sockets
+  if ip link show awg0 >/dev/null 2>&1; then
+    active_awg_port=$(awg show awg0 listen-port) || die "could not identify the active awg0 listener"
+  fi
+  udp_listeners=$(ss -Hlnu "sport = :$AWG_PORT") || die "could not inspect UDP listeners"
+  if [[ $active_awg_port != "$AWG_PORT" && -n $udp_listeners ]]; then
     die "UDP/$AWG_PORT is already in use"
   fi
-  if grep -q ":${SOCKS_PORT} " <<< "$(ss -lntp 2>/dev/null)"; then
-    warn "TCP/$SOCKS_PORT is already listening (check for conflicts)"
+  [[ ! -L $XRAY_CONFIG && ! -L $XRAY_AWG_DROPIN ]] || die "unexpected symlink in the Belka Xray configuration"
+  if [[ -e $XRAY_CONFIG || -x /usr/local/bin/xray ]] \
+      || systemctl cat xray >/dev/null 2>&1; then
+    if ! grep -Fxq 'Requires=awg-quick@awg0.service' "$XRAY_AWG_DROPIN" 2>/dev/null \
+        && ! jq -e '.inbounds | length == 1 and .[0].tag == "socks-foreign" and .[0].protocol == "socks"' \
+          "$XRAY_CONFIG" >/dev/null 2>&1; then
+      die "existing Xray installation is not managed by Belka"
+    fi
+  fi
+  sockets=$(ss -Hlnpt "sport = :$SOCKS_PORT") || die "could not inspect TCP listeners"
+  if awk -v endpoint="$FOREIGN_TUNNEL_IP:$SOCKS_PORT" \
+      '($4 == endpoint || $4 ~ /^(\*|0\.0\.0\.0|\[::\]):/) && $0 !~ /"xray"/ { occupied = 1 }
+       END { exit !occupied }' <<< "$sockets"; then
+    die "TCP/$SOCKS_PORT is already in use on the FOREIGN tunnel bind address"
+  fi
+  if [[ $ENABLE_UFW == 1 ]]; then
+    check_ssh_listener
   fi
 }
 
@@ -112,7 +136,7 @@ render_foreign_awg() {
 }
 
 start_awg() {
-  systemctl enable awg-quick@awg0 >>"$LOG" 2>&1 || true
+  systemctl enable awg-quick@awg0 >>"$LOG" 2>&1 || die "could not enable awg-quick@awg0 at boot"
   if (( TEMPLATE_CHANGED )) || ! systemctl is-active -q awg-quick@awg0; then
     systemctl restart awg-quick@awg0 >>"$LOG" 2>&1 \
       || die "awg-quick@awg0 failed; check: journalctl -u awg-quick@awg0 -n 100"
@@ -191,7 +215,7 @@ setup_google_ipv6() {
     export FOREIGN_PUBLIC_IP HE_SERVER_IPV4 HE_CLIENT_IPV6
     render_template "$SCRIPT_DIR/../config/foreign/he-ipv6.service.tpl" "$HE_UNIT" 644
     systemctl daemon-reload
-    systemctl enable belka-he-ipv6 >>"$LOG" 2>&1 || true
+    systemctl enable belka-he-ipv6 >>"$LOG" 2>&1 || die "could not enable belka-he-ipv6 at boot"
     if (( TEMPLATE_CHANGED )) || ! systemctl is-active -q belka-he-ipv6; then
       systemctl restart belka-he-ipv6 >>"$LOG" 2>&1 \
         || die "belka-he-ipv6 failed; check: journalctl -u belka-he-ipv6 -n 50"
@@ -285,29 +309,149 @@ EOF
 }
 
 install_xray() {
-  if [[ ! -x /usr/local/bin/xray ]]; then
+  install -d -m 755 /etc/systemd/system/xray.service.d
+  write_xray_dropin
+  if [[ ! -x /usr/local/bin/xray ]] || ! systemctl cat xray >/dev/null 2>&1; then
     local installer=/root/.cache/belka/xray-install.sh
-    download_file https://github.com/XTLS/Xray-install/raw/main/install-release.sh "$installer"
-    bash "$installer" install >>"$LOG" 2>&1 || die "Xray install failed"
+    local -a args=(install)
+    [[ -z $XRAY_VERSION ]] || args+=(--version "$XRAY_VERSION")
+    download_file "$XRAY_INSTALL_URL" "$installer"
+    bash "$installer" "${args[@]}" >>"$LOG" 2>&1 || die "Xray install failed"
   fi
   [[ -x /usr/local/bin/xray ]] || die "xray binary not found"
   systemctl cat xray >/dev/null 2>&1 || die "xray.service not found after install"
-  install -d -m 755 /usr/local/etc/xray /etc/systemd/system/xray.service.d
+  install -d -m 755 /usr/local/etc/xray
+  write_xray_dropin
+  systemctl daemon-reload
 }
 
-xray_config_backup() {
-  printf '%s\n' "$BELKA_CONFIG_DIR/xray-config.prev"
+write_xray_dropin() {
+  write_if_changed "$XRAY_AWG_DROPIN" 644 <<'EOF'
+[Unit]
+After=awg-quick@awg0.service
+Requires=awg-quick@awg0.service
+EOF
+  XRAY_DROPIN_CHANGED=$(( XRAY_DROPIN_CHANGED || TEMPLATE_CHANGED ))
 }
 
-# Preserve the working config before changes to either awg0 or Xray.
-backup_xray_config() {
-  [[ -r $XRAY_CONFIG ]] && systemctl is-active -q xray || return 0
+# Take a consistent snapshot only when there is a working Belka installation.
+backup_foreign() {
+  [[ -r $XRAY_CONFIG ]] && systemctl is-active -q xray \
+    && systemctl is-active -q awg-quick@awg0 || return 0
   local endpoint host port
   endpoint=$(xray_socks_endpoint "$XRAY_CONFIG") || return 0
   read -r host port <<< "$endpoint"
   xray_socks_ready "$host" "$port" || return 0
   install -d -m 700 "$BELKA_CONFIG_DIR"
-  write_if_changed "$(xray_config_backup)" 600 < "$XRAY_CONFIG"
+  FOREIGN_SNAPSHOT=$(mktemp -d "$BELKA_CONFIG_DIR/foreign-rollback.XXXXXXXX")
+  local path unit
+  for path in "${foreign_state_files[@]}"; do
+    if [[ -f $path ]]; then
+      cp -a --parents -- "$path" "$FOREIGN_SNAPSHOT"
+    fi
+  done
+  if systemctl is-active -q belka-he-ipv6; then
+    touch "$FOREIGN_SNAPSHOT/he-active"
+  fi
+  for unit in awg-quick@awg0 xray belka-he-ipv6; do
+    if systemctl is-enabled -q "$unit"; then
+      touch "$FOREIGN_SNAPSHOT/$unit.enabled"
+    fi
+  done
+  if [[ $ENABLE_UFW == 1 ]]; then
+    LC_ALL=C ufw show added >"$FOREIGN_SNAPSHOT/ufw-added"
+    LC_ALL=C ufw status >"$FOREIGN_SNAPSHOT/ufw-status"
+    cp /etc/default/ufw "$FOREIGN_SNAPSHOT/ufw-defaults"
+  fi
+  trap 'finish_foreign_update "$?"' EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+}
+
+restore_foreign_firewall() {
+  local snapshot=$1 added original rule direction policy
+  local -a args
+  local failed=0
+  [[ -f $snapshot/ufw-added ]] || return 0
+  original=$(<"$snapshot/ufw-added")
+  added=$(LC_ALL=C ufw show added) || return 1
+  if ! grep -Fxq 'Status: active' "$snapshot/ufw-status"; then
+    ufw --force disable >>"$LOG" 2>&1 || failed=1
+  fi
+  while IFS= read -r rule; do
+    ufw_rule_present "$added" "$rule" && continue
+    read -r -a args <<< "$rule"
+    ufw "${args[@]}" comment "$UFW_TUNNEL_COMMENT" >>"$LOG" 2>&1 || failed=1
+  done < <(foreign_ufw_managed_rules <<< "$original")
+  while IFS= read -r rule; do
+    ufw_rule_present "$original" "$rule" && continue
+    read -r -a args <<< "$rule"
+    ufw --force delete "${args[@]}" >>"$LOG" 2>&1 || failed=1
+  done < <(foreign_ufw_managed_rules <<< "$added")
+  rule="limit $SSH_PORT/tcp"
+  if ufw_rule_present "$added" "$rule" && ! ufw_rule_present "$original" "$rule"; then
+    ufw --force delete limit "$SSH_PORT/tcp" >>"$LOG" 2>&1 || failed=1
+  fi
+  for direction in INPUT OUTPUT; do
+    policy=$(sed -nE "s/^DEFAULT_${direction}_POLICY=\"?(ACCEPT|DROP|REJECT)\"?$/\1/p" "$snapshot/ufw-defaults")
+    case $policy in
+      ACCEPT) policy=allow ;;
+      DROP) policy=deny ;;
+      REJECT) policy=reject ;;
+      *) failed=1; continue ;;
+    esac
+    if [[ $direction == INPUT ]]; then direction=incoming; else direction=outgoing; fi
+    ufw --force default "$policy" "$direction" >>"$LOG" 2>&1 || failed=1
+  done
+  return "$failed"
+}
+
+finish_foreign_update() {
+  local rc=$1 path unit failed=0 endpoint host port
+  trap - EXIT INT TERM
+  if (( rc == 0 )); then
+    rm -r -- "$FOREIGN_SNAPSHOT"
+    return
+  fi
+  warn "FOREIGN update failed; restoring previous Belka configuration"
+  systemctl stop xray belka-he-ipv6 >>"$LOG" 2>&1 || true
+  systemctl stop awg-quick@awg0 >>"$LOG" 2>&1 || failed=1
+  if [[ -f $HE_UNIT ]]; then
+    systemctl disable belka-he-ipv6 >>"$LOG" 2>&1 || failed=1
+  fi
+  for path in "${foreign_state_files[@]}"; do
+    if [[ -f $FOREIGN_SNAPSHOT$path ]]; then
+      cp -aT -- "$FOREIGN_SNAPSHOT$path" "$path" || failed=1
+    else
+      rm -f -- "$path" || failed=1
+    fi
+  done
+  systemctl daemon-reload >>"$LOG" 2>&1 || failed=1
+  restore_foreign_firewall "$FOREIGN_SNAPSHOT" || failed=1
+  for unit in awg-quick@awg0 xray belka-he-ipv6; do
+    if [[ -f $FOREIGN_SNAPSHOT/$unit.enabled ]]; then
+      systemctl enable "$unit" >>"$LOG" 2>&1 || failed=1
+    elif systemctl is-enabled -q "$unit"; then
+      systemctl disable "$unit" >>"$LOG" 2>&1 || failed=1
+    fi
+  done
+  systemctl start awg-quick@awg0 >>"$LOG" 2>&1 || failed=1
+  if [[ -f $FOREIGN_SNAPSHOT/he-active ]]; then
+    systemctl start belka-he-ipv6 >>"$LOG" 2>&1 || failed=1
+  fi
+  if endpoint=$(xray_socks_endpoint "$XRAY_CONFIG"); then
+    read -r host port <<< "$endpoint"
+    restart_xray_ready "$host" "$port" || failed=1
+  else
+    failed=1
+  fi
+  if (( failed )); then
+    warn "FOREIGN rollback incomplete; recovery files are in $FOREIGN_SNAPSHOT"
+  else
+    log INFO "previous FOREIGN configuration restored and SOCKS is ready"
+    rm -r -- "$FOREIGN_SNAPSHOT"
+  fi
+  exit "$rc"
 }
 
 xray_socks_endpoint() {
@@ -346,39 +490,19 @@ render_xray() {
   fi
   export FOREIGN_TUNNEL_IP SOCKS_PORT XRAY_EXTRA_OUTBOUNDS XRAY_EXTRA_RULES \
     XRAY_DIRECT_SEND_THROUGH
-  write_if_changed /etc/systemd/system/xray.service.d/10-awg.conf 644 <<'EOF'
-[Unit]
-After=awg-quick@awg0.service
-Requires=awg-quick@awg0.service
-EOF
-  local unit_changed=$TEMPLATE_CHANGED
-  systemctl daemon-reload
-
   render_template_validated "$SCRIPT_DIR/../config/foreign/xray-socks.json.tpl" \
     "$XRAY_CONFIG" 644 /usr/local/bin/xray run -test -config
-  TEMPLATE_CHANGED=$(( TEMPLATE_CHANGED || unit_changed ))
+  TEMPLATE_CHANGED=$(( TEMPLATE_CHANGED || XRAY_DROPIN_CHANGED ))
   log INFO "rendered $XRAY_CONFIG"
 }
 
 start_xray() {
-  local backup endpoint host port
   if (( ! TEMPLATE_CHANGED )) && systemctl is-active -q xray \
       && xray_socks_ready "$FOREIGN_TUNNEL_IP" "$SOCKS_PORT"; then
     log INFO "xray unchanged and SOCKS is ready"
   elif restart_xray_ready "$FOREIGN_TUNNEL_IP" "$SOCKS_PORT"; then
     log INFO "xray restarted and SOCKS is ready"
   else
-    backup=$(xray_config_backup)
-    if [[ -r $backup ]] && ! cmp -s "$backup" "$XRAY_CONFIG" \
-        && endpoint=$(xray_socks_endpoint "$backup"); then
-      read -r host port <<< "$endpoint"
-      warn "xray SOCKS did not become ready; restoring $backup"
-      write_if_changed "$XRAY_CONFIG" 644 < "$backup"
-      if restart_xray_ready "$host" "$port"; then
-        die "xray SOCKS failed with the new config; previous config restored and SOCKS is ready"
-      fi
-      die "previous Xray config restored but SOCKS is still unavailable; check: journalctl -u xray -n 100"
-    fi
     die "xray SOCKS did not become ready; check: journalctl -u xray -n 100"
   fi
   systemctl enable xray >>"$LOG" 2>&1 || die "could not enable xray at boot"
@@ -389,9 +513,10 @@ setup_firewall_foreign() {
     log INFO "UFW disabled by env"
     return 0
   fi
-  local added rule status action
+  local added rule status action desired
   local -a args
   added=$(LC_ALL=C ufw show added) || die "could not read configured UFW rules"
+  desired=$(foreign_ufw_rules)
   while IFS= read -r rule; do
     ufw_rule_present "$added" "$rule" && continue
     read -r -a args <<< "$rule"
@@ -401,11 +526,15 @@ setup_firewall_foreign() {
         die "existing UFW rule conflicts with $rule; review ufw show added"
       fi
     done
+  done <<< "$desired"
+  while IFS= read -r rule; do
+    ufw_rule_present "$added" "$rule" && continue
+    read -r -a args <<< "$rule"
     if [[ ${args[0]} == allow ]]; then
       args+=(comment "$UFW_TUNNEL_COMMENT")
     fi
     ufw_rule "${args[@]}"
-  done < <(foreign_ufw_rules)
+  done <<< "$desired"
   status=$(LC_ALL=C ufw status verbose) || die "could not read UFW status"
   if ! grep -Fq 'Default: deny (incoming)' <<< "$status"; then
     ufw --force default deny incoming >>"$LOG" 2>&1
@@ -490,11 +619,13 @@ main() {
   belka_init foreign
   need_root
   check_os
+  if (( ! DRY_RUN )); then lock_deployment; fi
   load_env_file "$ENV_FILE" || warn "env file not found: $ENV_FILE"
   apply_defaults
 
   : "${FOREIGN_PUBLIC_IP:?FOREIGN_PUBLIC_IP is required (set it in $ENV_FILE)}"
   : "${RU_PUBLIC_IP:?RU_PUBLIC_IP is required (set it in $ENV_FILE)}"
+  validate_flags ENABLE_UFW
 
   if (( UNINSTALL )); then
     uninstall_foreign
@@ -503,10 +634,9 @@ main() {
 
   local stored_handoff=$BELKA_CONFIG_DIR/ru-handoff.env
   # RU public key: explicit argument > handoff file > stored handoff.
-  if [[ -n $HANDOFF_IN ]]; then
-    load_handoff "$HANDOFF_IN" ru
-  elif [[ -r $stored_handoff ]]; then
-    load_handoff "$stored_handoff" ru
+  local effective_handoff=${HANDOFF_IN:-$stored_handoff}
+  if [[ -n $HANDOFF_IN || ( -z $RU_PUB_KEY_ARG && -r $effective_handoff ) ]]; then
+    load_checked_handoff "$effective_handoff" ru "$ENV_FILE"
   fi
   if [[ -n $RU_PUB_KEY_ARG ]]; then
     handoff_valid_wg_key "$RU_PUB_KEY_ARG" \
@@ -514,6 +644,7 @@ main() {
     RU_PUBLIC_KEY=$RU_PUB_KEY_ARG
   fi
   export RU_PUBLIC_KEY="${RU_PUBLIC_KEY:-}"
+  validate_flags ENABLE_FAIL2BAN HARDEN_SSH AWG_ENABLE_S3S4
   validate_tunnel_net
   handoff_valid_ipv4 "$FOREIGN_PUBLIC_IP" || die "invalid FOREIGN_PUBLIC_IP"
   handoff_valid_ipv4 "$RU_PUBLIC_IP" || die "invalid RU_PUBLIC_IP"
@@ -524,6 +655,9 @@ main() {
   handoff_valid_mtu "$AWG_MTU" || die "invalid AWG_MTU"
   validate_google_ipv6
   validate_foreign_egress_ipv4
+  [[ -z $XRAY_VERSION || $XRAY_VERSION =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] \
+    || die "XRAY_VERSION must be empty or a stable Xray tag"
+  preflight_foreign
 
   if (( DRY_RUN )); then
     log INFO "dry-run: would install AmneziaWG + Xray, write $AWG_DIR/awg0.conf,"
@@ -543,12 +677,16 @@ main() {
   fi
 
   install_base_packages
-  preflight_foreign
   install_amneziawg
+  # Bash's EXIT trap must be able to read the list even after main returns.
+  foreign_state_files=("$AWG_DIR/awg0.conf" "$KEY_DIR/private.key" "$KEY_DIR/public.key"
+    "$BELKA_CONFIG_DIR/foreign-obfuscation.env" "$stored_handoff"
+    "$XRAY_CONFIG" "$XRAY_AWG_DROPIN" "$HE_UNIT" /root/belka-foreign-handoff.env)
+  backup_foreign
   gen_keypair
   load_or_gen_obfuscation
+  (( 10#$AWG_JMAX <= 10#$AWG_MTU )) || die "AWG_JMAX exceeds AWG_MTU"
 
-  backup_xray_config
   setup_firewall_foreign
   render_foreign_awg
   start_awg
@@ -557,14 +695,26 @@ main() {
   render_xray
   start_xray
   prune_foreign_ufw_rules "$(foreign_ufw_rules)"
-  if [[ -n $HANDOFF_IN && ! $HANDOFF_IN -ef $stored_handoff ]]; then
+  if [[ -n $RU_PUB_KEY_ARG ]]; then
+    write_if_changed "$stored_handoff" 600 <<EOF
+BELKA_ROLE=ru
+RU_PUBLIC_IP=$RU_PUBLIC_IP
+RU_TUNNEL_IP=$RU_TUNNEL_IP
+RU_PUBLIC_KEY=$RU_PUBLIC_KEY
+EOF
+  elif [[ -n $HANDOFF_IN && ! $HANDOFF_IN -ef $stored_handoff ]]; then
     install -d -m 700 "$BELKA_CONFIG_DIR"
     write_if_changed "$stored_handoff" 600 < "$HANDOFF_IN"
   fi
   write_foreign_handoff
+  if [[ -n $FOREIGN_SNAPSHOT ]]; then
+    finish_foreign_update 0
+  fi
   setup_fail2ban
   harden_ssh
   summary_foreign
 }
 
-main "$@"
+if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
+  main "$@"
+fi

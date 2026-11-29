@@ -207,7 +207,8 @@ Termination» через штатный override `server_config` в БД пан�
 bash scripts/verify.sh | grep -i sniff
 ```
 
-Должно быть `all Hiddify VLESS inbounds sniff SNI (routeOnly=false)`. Если после
+Должно быть `all N Hiddify VLESS inbound(s) sniff http/tls/quic (routeOnly=false)`,
+где `N` — число VLESS-inbound. Если после
 обновления Hiddify override пропал, `verify.sh` покажет `VLESS inbound(s) without
 sniffing` — повторите `install-ru.sh` (он делает `hiddify sync-configs` и
 перезапускает `hiddify-xray`), либо включите override в панели, примените конфиг и

@@ -51,6 +51,7 @@ parse_args() {
 }
 
 preflight_ru() {
+  check_awg_ownership
   check_tunnel_conflict
   # RU is the AmneziaWG client (no ListenPort): AWG_PORT is only the remote
   # endpoint, so a local UDP/$AWG_PORT listener is not a conflict.
@@ -146,6 +147,8 @@ install_hiddify() {
   # default HTTP client for remote rule-sets.
   hiddify_core_compat_dropin
   if [[ -d /opt/hiddify-manager ]]; then
+    hiddify_panel_present || die "incomplete Hiddify installation; inspect /root/belka-hiddify-install.out and repair Hiddify before retrying"
+    ensure_hiddify_panel_running
     log INFO "Hiddify Manager already installed"
     activate_hiddify_core_compat
     return 0
@@ -171,22 +174,33 @@ install_hiddify() {
     # pulls aborts on Hiddify's implicit default HTTP client for remote
     # rule-sets until the drop-in above is loaded. Treat it as success only
     # when the panel really is installed; WARP stays off in this deployment.
-    if [[ -f /opt/hiddify-manager/data/hiddify-panel/app.cfg ]] \
-      && systemctl is-enabled -q hiddify-panel 2>/dev/null; then
+    if hiddify_panel_present; then
       warn "Hiddify installer exited $rc but the panel is installed (likely WARP registration); continuing"
     else
       log ERROR "Hiddify installer failed; see $out"
-      tail -n 20 "$out" | sed -E 's/[A-Za-z0-9_-]{24,}/<redacted>/g' >&3 || true
       die "Hiddify install failed"
     fi
   fi
-  [[ -d /opt/hiddify-manager ]] || die "Hiddify install finished but /opt/hiddify-manager is missing"
+  hiddify_panel_present || die "Hiddify install finished without a usable panel; inspect $out"
+  ensure_hiddify_panel_running
   # Re-assert in case the installer replaced the unit directory, then load the
   # compatibility environment.
   hiddify_core_compat_dropin
   activate_hiddify_core_compat
   log INFO "Hiddify Manager installed; admin link: run 'hiddify admin' on the server"
   log INFO "installer output saved to $out (0600, contains the admin link)"
+}
+
+hiddify_panel_present() {
+  [[ -f /opt/hiddify-manager/data/hiddify-panel/app.cfg ]] \
+    && systemctl cat hiddify-panel >/dev/null 2>&1
+}
+
+ensure_hiddify_panel_running() {
+  systemctl is-active -q hiddify-panel && return 0
+  systemctl start hiddify-panel >>"$LOG" 2>&1 \
+    && systemctl is-active -q hiddify-panel \
+    || die "Hiddify panel is not running; see journalctl -u hiddify-panel"
 }
 
 # Hiddify 14.2 generates the REALITY-termination inbounds without "sniffing"
@@ -277,9 +291,11 @@ PY
   # sync-configs rewrites generated/xray.json but does not restart Xray, so the
   # running process would keep the old inbound definitions.
   if (( needs_regen )) || ! systemctl is-active -q hiddify-xray; then
-    systemctl restart hiddify-xray >>"$LOG" 2>&1 \
-      || warn "hiddify-xray restart failed; check systemctl status hiddify-xray"
-    log INFO "hiddify-xray restarted to load the REALITY sniffing override"
+    if systemctl restart hiddify-xray >>"$LOG" 2>&1; then
+      log INFO "hiddify-xray restarted to load the REALITY sniffing override"
+    else
+      warn "hiddify-xray restart failed; check systemctl status hiddify-xray"
+    fi
   fi
 }
 
@@ -307,7 +323,7 @@ render_ru_awg() {
 }
 
 start_awg() {
-  systemctl enable awg-quick@awg0 >>"$LOG" 2>&1 || true
+  systemctl enable awg-quick@awg0 >>"$LOG" 2>&1 || die "could not enable awg-quick@awg0 at boot"
   if (( TEMPLATE_CHANGED )) || ! systemctl is-active -q awg-quick@awg0; then
     systemctl restart awg-quick@awg0 >>"$LOG" 2>&1 \
       || die "awg-quick@awg0 failed; check: journalctl -u awg-quick@awg0 -n 100"
@@ -342,7 +358,7 @@ write_checklist() {
 }
 
 summary_ru() {
-  log INFO "RU setup complete"
+  log INFO "RU provisioning complete; apply the panel checklist and run verify.sh before connecting clients"
   local handshake=absent
   if grep -qE '^[1-9]' <<< "$(awg show awg0 latest-handshakes 2>/dev/null | awk 'NR==1{print $2}')"; then
     handshake=present
@@ -395,6 +411,7 @@ main() {
   belka_init ru
   need_root
   check_os
+  if (( ! DRY_RUN )); then lock_deployment; fi
   load_env_file "$ENV_FILE" || warn "env file not found: $ENV_FILE"
   apply_defaults
 
@@ -406,9 +423,15 @@ main() {
     exit 0
   fi
 
+  validate_flags INSTALL_HIDDIFY ENABLE_FAIL2BAN HARDEN_SSH RU_IP_FORWARD
+  handoff_valid_ipv4 "$RU_PUBLIC_IP" || die "invalid RU_PUBLIC_IP"
+  handoff_valid_ipv4 "$FOREIGN_PUBLIC_IP" || die "invalid FOREIGN_PUBLIC_IP"
+  handoff_valid_port "$SSH_PORT" || die "invalid SSH_PORT"
   if (( KEYS_ONLY )); then
-    install_base_packages
+    validate_tunnel_net
+    check_awg_ownership
     check_tunnel_conflict
+    install_base_packages
     install_amneziawg
     gen_keypair
     write_ru_handoff
@@ -419,23 +442,15 @@ EOF
     exit 0
   fi
 
-  # RU-owned values from the local env must survive loading the FOREIGN
-  # handoff (older handoffs also carry REALITY_SNI).
-  local local_ru_public_ip=${RU_PUBLIC_IP:-} local_reality_sni=${REALITY_SNI:-}
   local stored_handoff=$BELKA_CONFIG_DIR/foreign-handoff.env
   if [[ -z $HANDOFF_IN ]]; then
     HANDOFF_IN=${FOREIGN_HANDOFF_FILE:-$stored_handoff}
   fi
-  load_handoff "$HANDOFF_IN" foreign
-  if [[ -n $local_ru_public_ip ]]; then
-    RU_PUBLIC_IP=$local_ru_public_ip
-  fi
-  if [[ -n $local_reality_sni ]]; then
-    REALITY_SNI=$local_reality_sni
-  fi
+  load_checked_handoff "$HANDOFF_IN" foreign "$ENV_FILE"
 
   validate_tunnel_net
   (( 10#$AWG_JMAX <= 10#$AWG_MTU )) || die "AWG_JMAX exceeds AWG_MTU in FOREIGN handoff"
+  preflight_ru
 
   if (( DRY_RUN )); then
     log INFO "dry-run: would install AmneziaWG + Hiddify Manager, write the hiddify-core compatibility drop-in,"
@@ -446,7 +461,6 @@ EOF
   fi
 
   install_base_packages
-  preflight_ru
   install_hiddify
   apply_hiddify_reality_sniffing
   install_amneziawg

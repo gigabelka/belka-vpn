@@ -50,6 +50,12 @@ need_root() {
   (( EUID == 0 )) || die "run as root"
 }
 
+lock_deployment() {
+  local deploy_lock_fd
+  exec {deploy_lock_fd}>/run/lock/belka-vpn.lock
+  flock -n "$deploy_lock_fd" || die "another Belka deployment is running on this server"
+}
+
 check_os() {
   [[ -r /etc/os-release ]] || die "/etc/os-release not found"
   # shellcheck disable=SC1091
@@ -85,6 +91,8 @@ apply_defaults() {
   : "${HE_SERVER_IPV4:=}"
   : "${HE_CLIENT_IPV6:=}"
   : "${FOREIGN_EGRESS_IPV4:=}"
+  : "${XRAY_INSTALL_URL:=https://github.com/XTLS/Xray-install/raw/main/install-release.sh}"
+  : "${XRAY_VERSION:=}"
   export AWG_PORT TUNNEL_NET FOREIGN_TUNNEL_IP RU_TUNNEL_IP SOCKS_PORT AWG_MTU \
     SSH_PORT REALITY_SNI ENABLE_UFW ENABLE_FAIL2BAN AWG_ENABLE_S3S4 \
     INSTALL_HIDDIFY HIDDIFY_INSTALL_URL HARDEN_SSH RU_IP_FORWARD \
@@ -96,15 +104,26 @@ apply_defaults() {
 load_env_file() {
   local f=$1
   [[ -r $f ]] || return 1
-  local mode
+  local mode first=""
+  IFS= read -r first < "$f" || true
+  if [[ $first == $'\xEF\xBB\xBF'* ]] || LC_ALL=C grep -Uq $'\r$' "$f"; then
+    die "env file $f must use LF and UTF-8 without BOM"
+  fi
   mode=$(stat -c %a "$f" 2>/dev/null || echo unknown)
   [[ $mode == 600 ]] || warn "env file $f has mode $mode (expected 600)"
-  # shellcheck disable=SC1090
   set -a
-  . "$f"
+  # shellcheck disable=SC1090
+  . "$f" || die "could not load env file: $f"
   set +a
   log INFO "loaded env file: $f"
   return 0
+}
+
+validate_flags() {
+  local name
+  for name in "$@"; do
+    [[ ${!name} == 0 || ${!name} == 1 ]] || die "$name must be 0 or 1"
+  done
 }
 
 # Handoff files carry public data only. Parse them as KEY=VALUE lines against a
@@ -241,15 +260,51 @@ load_handoff() {
   log INFO "loaded handoff: $f (role $expected_role)"
 }
 
+# Keep public addresses explicit during migration. Shared tunnel settings still
+# come from the handoff. REALITY_SNI is always local to RU.
+load_checked_handoff() {
+  local file=$1 producer=$2 env_file=$3 name
+  local local_sni=$REALITY_SNI
+  local -A before=()
+  local -a shared=(AWG_PORT TUNNEL_NET RU_TUNNEL_IP FOREIGN_TUNNEL_IP SOCKS_PORT AWG_MTU)
+  for name in RU_PUBLIC_IP FOREIGN_PUBLIC_IP "${shared[@]}"; do
+    before[$name]=${!name:-}
+  done
+  load_handoff "$file" "$producer"
+  for name in RU_PUBLIC_IP FOREIGN_PUBLIC_IP; do
+    if [[ -n ${before[$name]} && ${before[$name]} != "${!name}" ]]; then
+      die "$name in $env_file (${before[$name]}) differs from $file (${!name}); update the env and exchange fresh handoffs"
+    fi
+  done
+  for name in "${shared[@]}"; do
+    if [[ ${before[$name]} != "${!name}" ]]; then
+      warn "$name: using ${!name} from $file (local value: ${before[$name]})"
+    fi
+  done
+  REALITY_SNI=$local_sni
+}
+
 # ------------------------------------------------------------------- apt ---
 
 apt_update() {
-  DEBIAN_FRONTEND=noninteractive apt-get update >>"$LOG" 2>&1 \
-    || die "apt-get update failed"
+  local attempt rc out
+  for attempt in 1 2 3 4 5 6; do
+    if out=$(LC_ALL=C DEBIAN_FRONTEND=noninteractive apt-get update -o APT::Update::Error-Mode=any 2>&1); then
+      printf '%s\n' "$out" >>"$LOG"
+      return 0
+    else
+      rc=$?
+      printf '%s\n' "$out" >>"$LOG"
+    fi
+    if (( attempt == 6 )) || [[ $out != *"Could not get lock"* ]]; then
+      die "apt-get update failed (exit $rc); see $LOG"
+    fi
+    sleep 10
+  done
 }
 
 apt_install() {
-  DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "$@" \
+  DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=60 install -y --no-install-recommends "$@" \
     >>"$LOG" 2>&1 || die "apt-get install failed: $*"
 }
 
@@ -636,13 +691,71 @@ validate_tunnel_net() {
 }
 
 check_tunnel_conflict() {
-  if grep -Fq "$TUNNEL_NET" <<< "$(ip -4 route show)" && ! ip link show awg0 >/dev/null 2>&1; then
-    warn "route for $TUNNEL_NET already exists; check Docker/libvirt/LAN conflicts"
+  local routes line route net bits mask candidate
+  routes=$(ip -4 route show table all) || die "could not inspect IPv4 routes"
+  net=$(ipv4_to_int "${TUNNEL_NET%/*}")
+  while IFS= read -r line; do
+    [[ " $line " != *" dev awg0 "* ]] || continue
+    read -r route candidate _ <<< "$line"
+    case $route in
+      local|broadcast|unicast|blackhole|unreachable|prohibit|throw) route=$candidate ;;
+    esac
+    [[ -n $route && $route != default ]] || continue
+    bits=32
+    if [[ $route == */* ]]; then
+      bits=${route##*/}
+      route=${route%/*}
+    fi
+    candidate=$(ipv4_to_int "$route") || continue
+    (( bits > 0 )) || continue
+    (( bits <= TUNNEL_PREFIX )) || bits=$TUNNEL_PREFIX
+    mask=$(( (0xFFFFFFFF << (32 - bits)) & 0xFFFFFFFF ))
+    if (( (candidate & mask) == (net & mask) )); then
+      die "TUNNEL_NET=$TUNNEL_NET overlaps an existing route: $line"
+    fi
+  done <<< "$routes"
+}
+
+check_awg_ownership() {
+  local conf=$AWG_DIR/awg0.conf expected_key="" live_public_key config_public_key
+  [[ ! -L $conf ]] || die "unexpected symlink at $conf"
+  if [[ ! -e $conf ]]; then
+    if ip link show awg0 >/dev/null 2>&1; then
+      die "awg0 already exists without the Belka configuration at $conf"
+    fi
+    return 0
+  fi
+  [[ -f $conf ]] || die "unexpected file type at $conf"
+  if ! grep -Fxq '# Managed by belka-vpn' "$conf"; then
+    # Recognize old generated configs using the recorded key and AWG settings.
+    [[ -s $KEY_DIR/private.key ]] && expected_key=$(<"$KEY_DIR/private.key")
+    if [[ -z $expected_key ]] || ! grep -Fqx -f <(printf 'PrivateKey = %s\n' "$expected_key") "$conf" \
+        || ! grep -q '^Jc = ' "$conf" || ! grep -q '^H4 = ' "$conf"; then
+      die "existing $conf does not match a Belka configuration"
+    fi
+  fi
+  if ip link show awg0 >/dev/null 2>&1; then
+    live_public_key=$(awg show awg0 public-key 2>/dev/null) || die "existing awg0 is not a usable AmneziaWG interface"
+    config_public_key=$(awk -F ' = ' '$1 == "PrivateKey" {print $2; exit}' "$conf" | awg pubkey 2>/dev/null) \
+      || die "could not read the public key for $conf"
+    [[ $live_public_key == "$config_public_key" ]] || die "running awg0 does not match $conf"
   fi
 }
 
-port_udp_busy() {
-  grep -qE "[:.]$1$" <<< "$(ss -lunp 2>/dev/null | awk '{print $4}')"
+check_ssh_listener() {
+  local sockets listen
+  sockets=$(ss -Hlnpt "sport = :$SSH_PORT") || die "could not inspect SSH listeners"
+  sockets=$(awk '$4 !~ /^(127\.|\[::1\]:)/' <<< "$sockets")
+  if grep -Eq '"sshd(-session)?"' <<< "$sockets"; then
+    return 0
+  fi
+  if systemctl is-active -q ssh.socket && grep -Fq '"systemd"' <<< "$sockets"; then
+    listen=$(systemctl show -p Listen --value ssh.socket) || die "could not inspect ssh.socket"
+    if grep -Eq ":$SSH_PORT \(Stream\)" <<< "$listen"; then
+      return 0
+    fi
+  fi
+  die "SSH_PORT=$SSH_PORT has no external sshd or ssh.socket listener; check the port before enabling UFW"
 }
 
 tunnel_peer_present() {

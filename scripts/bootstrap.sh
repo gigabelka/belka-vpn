@@ -92,8 +92,17 @@ if (( DRY_RUN )); then
 fi
 
 export DEBIAN_FRONTEND=noninteractive
-apt-get update -qq
-apt-get install -y -qq --no-install-recommends git curl ca-certificates >/dev/null
+for attempt in 1 2 3 4 5 6; do
+  if apt_output=$(LC_ALL=C apt-get update -qq -o APT::Update::Error-Mode=any 2>&1); then
+    break
+  fi
+  printf '%s\n' "$apt_output" >&2
+  if (( attempt == 6 )) || [[ $apt_output != *"Could not get lock"* ]]; then
+    exit 1
+  fi
+  sleep 10
+done
+apt-get -o DPkg::Lock::Timeout=60 install -y -qq --no-install-recommends git curl ca-certificates >/dev/null
 
 if [[ -e $DEST && ! -d $DEST/.git ]]; then
   echo "$DEST exists but is not a git repository; remove it or use tar/scp" >&2

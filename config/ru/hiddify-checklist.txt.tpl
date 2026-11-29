@@ -18,6 +18,9 @@ Reality SNI candidate: ${REALITY_SNI}
      ports). Port 80 itself stays open for certificates.
    - Disabling a protocol after clients connected: they must update the
      subscription; until then Xray logs "not trojan protocol" rejects.
+   - Custom Proxies: disable every HC (hiddify-core) proxy. Leave only VLESS,
+     Reality and TCP enabled. After applying, refresh a client subscription
+     and check that it offers only Xray configurations, including for Telegram.
    - Domains: no domain -> use the server IP (self-signed)
    NOTE: hiddify-core runs with a compatibility environment. Until you finish
    this checklist and press Apply, its default non-VLESS inbounds may be
@@ -89,6 +92,8 @@ Reality SNI candidate: ${REALITY_SNI}
    (otherwise geoip:ru and domain:ru go to blackhole and Russian sites break).
 
 5) Actions -> Apply now
+   If the installer reported a missing Reality terminator before the initial
+   panel setup, rerun install-ru.sh after Apply now to apply its sniffing override.
 
 6) Verify the generated Xray config
    - sniffing enabled (http/tls/quic), routeOnly = false on ALL VLESS inbounds,

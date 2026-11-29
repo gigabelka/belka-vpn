@@ -122,9 +122,14 @@ bash scripts/configure.sh --role ru        # пишет /etc/belka-vpn/ru.env
 
 ```bash
 bash scripts/configure.sh --role both --output-dir ~/belka-env
+ssh root@<RU_IP> 'install -d -m 700 /etc/belka-vpn'
+ssh root@<FOREIGN_IP> 'install -d -m 700 /etc/belka-vpn'
 scp ~/belka-env/ru.env root@<RU_IP>:/etc/belka-vpn/ru.env
 scp ~/belka-env/foreign.env root@<FOREIGN_IP>:/etc/belka-vpn/foreign.env
 ```
+
+Заполняйте env-файлы в UTF-8 без BOM, с окончаниями строк LF. На FOREIGN
+сверьте `SSH_PORT` с фактическим слушателем и оставьте доступ к консоли провайдера.
 
 Неинтерактивный режим (все значения и флаги берутся из окружения, кроме `ENABLE_UFW` для RU — он всегда `0`):
 
@@ -257,6 +262,9 @@ bash scripts/verify.sh --role foreign
 
 ## Обновление
 
+Если у новых серверов будут другие IP, используйте
+[порядок миграции из runbook](docs/runbook.md#миграция-на-новые-ip).
+
 ```bash
 # только если /opt/belka-vpn — git-клон (шаг 1, git clone)
 bash /root/bootstrap.sh foreign --ref main --env-file /etc/belka-vpn/foreign.env
@@ -271,7 +279,7 @@ bash /root/bootstrap.sh foreign --ref main --env-file /etc/belka-vpn/foreign.env
 
 Скрипты идемпотентны: повторный запуск не дублирует правила, не перегенерирует ключи и не перезапускает сервисы без изменений. Ротация — `ROTATE_KEYS=1` / `ROTATE_OBFUSCATION=1` (с последующей передачей handoff на другую сторону, см. `docs/runbook.md`).
 
-Дополнительные аргументы `bootstrap.sh` передаются установщику. Явный разделитель — `--`, например `bootstrap.sh ru -- --handoff /root/belka-foreign-handoff.env --dry-run`. Сам `bootstrap.sh` забирает `--ref`, `--env-file`, `-h`. С `--dry-run` он запускает установщик из существующего checkout без `apt-get` и `git fetch/checkout`. Установщик проверяет handoff и адреса туннеля, печатает план и завершает работу.
+Дополнительные аргументы `bootstrap.sh` передаются установщику. Явный разделитель — `--`, например `bootstrap.sh ru -- --handoff /root/belka-foreign-handoff.env --dry-run`. Сам `bootstrap.sh` забирает `--ref`, `--env-file`, `-h`. С `--dry-run` он запускает установщик из существующего checkout без `apt-get` и `git fetch/checkout`. Установщик сверяет env и handoff, проверяет маршруты и слушатели и печатает план.
 
 ## Откат
 

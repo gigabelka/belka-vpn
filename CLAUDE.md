@@ -28,8 +28,9 @@ English. Roles are always named exactly `ru` and `foreign`.
   lines against a per-role allowlist; it never sources them. Handoffs carry public
   data only: public keys, obfuscation parameters, and the shared tunnel settings (public
   IPs, `AWG_PORT`, tunnel IPs/net, `SOCKS_PORT`, `AWG_MTU`). The FOREIGN handoff is
-  parsed after `ru.env` and overrides those shared values; `install-ru.sh` restores the
-  RU-owned `RU_PUBLIC_IP` and `REALITY_SNI` afterwards.
+  parsed after `ru.env`. Both roles reject a handoff whose public IPs contradict
+  the local env. Shared tunnel settings still come from the handoff, with a warning
+  on differences. `REALITY_SNI` remains local to RU.
 - RU firewall is owned by Hiddify Manager; only the FOREIGN server uses UFW.
   `configure.sh` always writes `ENABLE_UFW=0` to `ru.env`, though `install-ru.sh` never
   reads the flag. Do not add manual `ufw`/`iptables` rules on RU; removing a stale rule
@@ -44,6 +45,7 @@ Repo checks (the only local "tests"):
 
 ```bash
 bash tests/lint.sh          # full suite; exits non-zero on any FAIL
+bash tests/deployment.sh    # rootless regression checks with mocked services
 bash -n scripts/lib.sh      # single-file syntax check
 ```
 

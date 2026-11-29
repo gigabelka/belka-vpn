@@ -61,12 +61,17 @@ apply_defaults
 
 if [[ $TARGET_ROLE == ru ]]; then
   if [[ -r $BELKA_CONFIG_DIR/foreign-handoff.env ]]; then
-    load_handoff "$BELKA_CONFIG_DIR/foreign-handoff.env" foreign
+    load_checked_handoff "$BELKA_CONFIG_DIR/foreign-handoff.env" foreign "$ENV_FILE"
   elif [[ -r /root/belka-foreign-handoff.env ]]; then
-    load_handoff /root/belka-foreign-handoff.env foreign
+    load_checked_handoff /root/belka-foreign-handoff.env foreign "$ENV_FILE"
   else
     warn "FOREIGN handoff not found; using env defaults for the tunnel endpoints"
   fi
+elif [[ -r $BELKA_CONFIG_DIR/ru-handoff.env ]]; then
+  load_checked_handoff "$BELKA_CONFIG_DIR/ru-handoff.env" ru "$ENV_FILE"
+fi
+if [[ $TARGET_ROLE == foreign ]]; then
+  validate_flags ENABLE_UFW GOOGLE_IPV6_EGRESS
 fi
 
 STRICT_EGRESS=0
@@ -584,6 +589,10 @@ check_ru() {
   fi
   if [[ ! -d /opt/hiddify-manager ]]; then
     bad "Hiddify Manager is missing"
+  elif ! systemctl is-active -q hiddify-panel; then
+    bad "hiddify-panel is not active"
+  else
+    ok "hiddify-panel is active"
   fi
 
   if timeout 5 bash -c "</dev/tcp/${FOREIGN_TUNNEL_IP}/${SOCKS_PORT}" 2>/dev/null; then

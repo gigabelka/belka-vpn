@@ -1,3 +1,4 @@
+# Managed by belka-vpn
 [Interface]
 Address = ${RU_TUNNEL_IP}/${TUNNEL_PREFIX}
 PrivateKey = ${RU_PRIVATE_KEY}

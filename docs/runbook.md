@@ -44,6 +44,8 @@ bash scripts/configure.sh --role ru        # /etc/belka-vpn/ru.env
 
 ```bash
 bash scripts/configure.sh --role both --output-dir ~/belka-env
+ssh root@<RU_IP> 'install -d -m 700 /etc/belka-vpn'
+ssh root@<FOREIGN_IP> 'install -d -m 700 /etc/belka-vpn'
 scp ~/belka-env/ru.env root@<RU_IP>:/etc/belka-vpn/ru.env
 scp ~/belka-env/foreign.env root@<FOREIGN_IP>:/etc/belka-vpn/foreign.env
 ```
@@ -65,7 +67,10 @@ install -m 600 scripts/env/ru.env.example /etc/belka-vpn/ru.env
 # заполните RU_PUBLIC_IP и FOREIGN_PUBLIC_IP
 ```
 
-В env-файлах нет приватных ключей: только IP, порты, MTU и флаги.
+Сохраняйте env-файлы в UTF-8 без BOM, с окончаниями строк LF. На FOREIGN
+сверьте `SSH_PORT` с слушателем (`ss -lntp`, для сокета также
+`systemctl show -p Listen ssh.socket`). После настройки UFW откройте второе
+SSH-подключение, пока первая сессия и консоль провайдера доступны.
 
 ## 3. Зарубежный сервер: первый проход
 
@@ -82,9 +87,11 @@ bash scripts/install-foreign.sh --env-file /etc/belka-vpn/foreign.env
    только на `awg0` с RU;
 5. пишет `/etc/amnezia/amneziawg/awg0.conf` (пока без peer RU) и поднимает `awg0`;
 6. при `GOOGLE_IPV6_EGRESS=1` — IPv6-выход для Google (см. ниже), иначе пропускается;
-7. ставит Xray-core и SOCKS на `172.16.0.1:1080`. Xray стартует после успешного
-   запуска `awg0`. Установщик проверяет SOCKS5 и при сбое пробует восстановить
-   предыдущий рабочий конфиг из `/etc/belka-vpn/xray-config.prev`;
+7. ставит Xray-core и SOCKS на `${FOREIGN_TUNNEL_IP}:${SOCKS_PORT}`. Xray стартует
+   после `awg0`. При обновлении рабочего FOREIGN установщик делает снимок
+   конфигурации Xray, AWG, HE и правил UFW, которыми управляет проект. При сбое
+   до публикации handoff он пытается вернуть этот набор и проверяет SOCKS5.
+   При неполном откате путь к закрытой копии `foreign-rollback.*` остаётся в журнале;
 8. убирает устаревшие правила с меткой `belka-vpn-tunnel` и публикует
    `/root/belka-foreign-handoff.env`;
 9. fail2ban для SSH; при `HARDEN_SSH=1` — hardening SSH.
@@ -173,17 +180,20 @@ hiddify admin   # ссылка — секрет
 3. Only IPv4 = ON; DNS `1.1.1.1`; firewall Hiddify пока OFF (включать в
    панели после успешного `verify.sh`; ручных ufw/iptables не добавлять).
 4. Reality 443/tcp; SNI — чужой TLS1.3/HTTP2-сайт (Scanner).
-5. Outbound `FOREIGN-Domains`: Socks `172.16.0.1:1080`, списки
+5. Outbound `FOREIGN-Domains`: адрес и порт SOCKS из чек-листа (по умолчанию
+   `172.16.0.1:1080`), списки
    `/root/belka-foreign-domains.txt` + `/root/belka-foreign-geosites.txt`,
    **без** `geoip:google`, Domestic sites OFF.
-6. Outbound `FOREIGN-Google-IP`: Socks `172.16.0.1:1080`, только
+6. Outbound `FOREIGN-Google-IP`: тот же SOCKS, только
    `/root/belka-foreign-google-ip.txt` (`geoip:google`), Sites пустые.
-   Outbound `FOREIGN-Telegram-IP`: Socks `172.16.0.1:1080`, только
+   Outbound `FOREIGN-Telegram-IP`: тот же SOCKS, только
    `/root/belka-foreign-telegram-ip.txt`.
 7. Порядок: FOREIGN-Domains → FOREIGN-Google-IP → FOREIGN-Telegram-IP → Direct
    (default). WARP OFF. Встроенный Block остаётся выше Socks, но без списков и с
    Domestic sites OFF.
 8. Apply now.
+   Если при первом прогоне установщик сообщил, что Reality terminator ещё
+   отсутствует, запустите `install-ru.sh` повторно после Apply now.
 9. Проверить сгенерированный конфиг:
    - sniffing `http/tls/quic`, `routeOnly=false`;
    - три Socks-outbound;
@@ -336,7 +346,7 @@ Telegram, OpenAI и остальные сервисы без отдельног�
 4. На RU проверьте страну через SOCKS:
 
    ```bash
-   bash scripts/verify.sh --google-only --expect-country fi
+   bash scripts/verify.sh --google-only --expect-country <код-страны>
    ```
 
    Без `--expect-country` режим печатает страну и падает только на `ru`/пустом ответе.
@@ -352,12 +362,51 @@ Telegram, OpenAI и остальные сервисы без отдельног�
 
 Если новый адрес становится основным выходом системы, `sendThrough` не нужен. Если
 он заменяет публичный адрес, на который RU подключается по AmneziaWG, обновите
-`FOREIGN_PUBLIC_IP` в env-файлах и заново обменяйтесь handoff (см. раздел 4).
+`FOREIGN_PUBLIC_IP` в env-файлах и заново обменяйтесь handoff по процедуре ниже.
 Откат: очистите `FOREIGN_EGRESS_IPV4` и повторно запустите установщик.
 
 ## 10. Обновление и ротация
 
 Повторный запуск скриптов идемпотентен. Ключи и обфускация переиспользуются.
+
+### Миграция на новые IP
+
+1. Оставьте старую пару доступной до приёмки. Если переносите пользователей,
+   сохраните штатный бэкап Hiddify. Для сохранения идентичности AWG отдельно
+   перенесите каталоги ключей по ролям и параметры обфускации FOREIGN через
+   защищённый канал. Создайте оба env с новыми публичными IP. Старые handoff
+   хранят прежние адреса, поэтому сгенерируйте их заново даже при сохранении ключей.
+2. Убедитесь, что в firewall провайдера открыты SSH, TCP/80 и TCP/443 на RU,
+   а на FOREIGN доступен UDP `AWG_PORT` с RU. `FOREIGN_PUBLIC_IP` — адрес
+   назначения AWG. `RU_PUBLIC_IP` используется FOREIGN для фильтрации источника
+   AWG и должен совпадать с адресом, который видит FOREIGN. Если NAT использует
+   разные входящий и исходящий адреса RU, укажите для UFW источник AWG, а
+   для SSH, VLESS и DNS используйте входящий адрес. Публичный адрес выхода
+   через SOCKS может отличаться от `FOREIGN_PUBLIC_IP`.
+3. Пройдите [первый запуск FOREIGN](#3-зарубежный-сервер-первый-проход), затем
+   RU `--keys-only`. Передайте свежий RU handoff на FOREIGN с `--handoff`,
+   повторите установку FOREIGN и передайте его свежий handoff на RU. При
+   замене только одного узла также обновите оба env и явно передайте
+   обновлённые handoff установщикам. Изменения общих параметров туннеля
+   публикуйте с FOREIGN, затем применяйте на RU.
+4. Восстановите бэкап панели либо пройдите чек-лист с нуля. После перезагрузки
+   обоих узлов запустите `verify.sh` на RU и `verify.sh --role foreign` на
+   FOREIGN с `--expect-egress <публичный IPv4 выхода>`. С внешнего клиента
+   проверьте VLESS, обе ветки маршрутизации и Telegram с медиа. Если Gemini
+   важен, отдельно проверьте страну выхода в `--google-only`.
+5. После проверки обновите DNS домена подписки или выдайте профили для нового
+   буквального IP. При возврате переключите DNS обратно или используйте старые
+   профили, пока старая пара остаётся доступной.
+
+### Версии компонентов
+
+Перед переездом запишите проверенные коммит проекта, версию панели, вывод
+`xray version` и версии пакетов AmneziaWG. Для свежего RU можно указать
+проверенный установщик версии через `HIDDIFY_INSTALL_URL`. Для свежего FOREIGN
+укажите `XRAY_INSTALL_URL` с коммитом установщика и `XRAY_VERSION` с тегом
+проверенного релиза. Пустой `XRAY_VERSION` оставляет выбор установщику.
+Эти настройки применяются при первичной установке компонента. Доступность
+пакетов и заголовков ядра проверяйте на новом образе до переключения.
 
 ### Доставка кода на серверы с Windows
 

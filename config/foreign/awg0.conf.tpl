@@ -1,3 +1,4 @@
+# Managed by belka-vpn
 [Interface]
 Address = ${FOREIGN_TUNNEL_IP}/${TUNNEL_PREFIX}
 ListenPort = ${AWG_PORT}
