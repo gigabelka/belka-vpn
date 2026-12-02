@@ -237,6 +237,10 @@ inactive. Keys and AmneziaWG obfuscation are reused on reruns; rotation is opt-i
   (`curl --resolve` works) while names stop resolving; check
   `Test-NetConnection <corp-DNS> -Port 80` (True) vs `-Port 53` (False). Keep Strict
   Route off when a corporate NRPT zone is needed; that zone's DNS then goes direct.
+  Hiddify can flip the preference back to its default (enabled) when its preferences
+  fail to parse (e.g. `FormatException` in `%APPDATA%\Hiddify\hiddify\app.log`,
+  `first_used_at` reset), so re-check the toggle first when a working corporate-DNS
+  setup breaks after an update or restart.
 - Hiddify Manager removal is intentionally manual and destructive; `install-ru.sh
   --uninstall` leaves it installed.
 - Hiddify reruns its installer on every RU boot and auto-updates nightly; the installer

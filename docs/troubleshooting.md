@@ -651,6 +651,22 @@ curl.exe -I --resolve corp.example:443:192.0.2.20 https://corp.example/
 Если `Resolve-DnsName` молчит, порт 80/443 у корпоративного DNS отвечает, а порт 53 —
 нет, а `curl --resolve` даёт 200/302, значит блокируется именно DNS.
 
+`nslookup` без указания сервера может ввести в заблуждение: он не учитывает NRPT и
+спрашивает DNS из настроек адаптера (DNS туннеля), поэтому имя резолвится. Полная
+картина при включённом Strict Route:
+
+| Запрос | Результат |
+|---|---|
+| `Resolve-DnsName corp.example` — системный резолвер, учитывает NRPT | таймаут |
+| `nslookup corp.example` — обходит NRPT, спрашивает DNS туннеля | отвечает |
+| `nslookup corp.example 192.0.2.10` — корпоративный DNS | таймаут |
+| `nslookup corp.example 1.1.1.1` — внешний DNS через туннель | отвечает |
+| `curl.exe -I --resolve corp.example:443:192.0.2.20 https://corp.example/` | 200/302 |
+| `Test-NetConnection 192.0.2.10 -Port 53` | False |
+
+То есть через туннель DNS работает, а запрос к корпоративному серверу вне туннеля
+блокируется — это признак Strict Route, а не падения корпоративного DNS.
+
 Почему так: NRPT-правила Windows отправляют DNS корпоративной зоны на корпоративный
 сервер `192.0.2.10`, доступный только через ZeroTier. Hiddify в режиме **TUN** с
 включённой «Строгой маршрутизацией» блокирует весь трафик порта 53 (TCP и UDP), идущий
@@ -666,6 +682,25 @@ Hiddify 5.9.15: после этого `Resolve-DnsName corp.example` отвеч�
 зоны уходит напрямую на корпоративный сервер вне туннеля (именно это и нужно в доверенной
 сети), а остальной DNS по-прежнему идёт через remote-DNS провайдера. Держите переключатель
 выключенным, пока нужен корпоративный DNS.
+
+Переключатель может включиться сам: после обновления Hiddify или сброса его
+предпочтений «Строгая маршрутизация» возвращается к значению по умолчанию —
+включено. Признаки в `%APPDATA%\Hiddify\hiddify\app.log`:
+`[ERROR] [app.preferences] ... FormatException`, а в
+`%APPDATA%\Hiddify\hiddify\shared_preferences.json` поле `first_used_at` содержит
+дату сброса. Настройки маршрутизации belka при этом не меняются — достаточно снова
+выключить переключатель. Текущее значение лежит в
+`%APPDATA%\Hiddify\hiddify\data\AppSettings.db` (LevelDB, ключ `strict-route`);
+править его вручную при запущенном Hiddify нельзя, только через GUI.
+
+После выключения проверьте, что обычный трафик не пострадал:
+
+```powershell
+curl.exe -s -o NUL -w "%{http_code}`n" https://www.google.com/generate_204   # 204
+curl.exe -s -o NUL -w "%{http_code}`n" https://www.youtube.com/              # 200
+```
+
+`api.anthropic.com` и `api.openai.com` не должны отвечать 403.
 
 Пошаговая настройка клиента — `docs/hiddify-client.md`.
 
